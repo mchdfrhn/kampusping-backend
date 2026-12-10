@@ -2,14 +2,17 @@
 
 Contract (identical on the gateway side):
 - ``POST /messages`` ``{"to", "text", "client_ref"}`` -> 200 ``{"provider_message_id"}``,
-  404 ``{"error": "not_on_whatsapp"}``, 503 ``{"error": "disconnected"}``
+  404 ``{"error": "not_on_whatsapp"}``, 502 ``{"error": "send_failed"}`` (connected, but this
+  message could not be sent), 503 ``{"error": "disconnected"}``
 - ``GET /status`` -> 200 ``{"state", "qr"}``
 - ``POST /logout`` -> 200 or 204
 All calls carry ``Authorization: Bearer <api key>``.
 
-Mapping of answers that are not 2xx: 401/403 (key rejected), 404 (other than
-``not_on_whatsapp`` on send), 429, 3xx and 5xx -> ``ProviderUnavailable``; any other 4xx
-(400, 422, ...) -> ``ProviderRejected`` (the request itself is wrong; retrying cannot help).
+Mapping of answers that are not 2xx: 502 ``send_failed`` -> ``ProviderSendFailed`` (the
+sender retries that message with back-off and goes on with the rest); 401/403 (key rejected),
+404 (other than ``not_on_whatsapp`` on send), 429, 3xx and other 5xx -> ``ProviderUnavailable``;
+any other 4xx (400, 422, ...) -> ``ProviderRejected`` (the request itself is wrong; retrying
+cannot help).
 
 Logging never includes message text, the API key or raw response bodies; phone numbers are
 only logged through ``mask_phone``.
@@ -23,6 +26,7 @@ import httpx
 from app.modules.whatsapp.provider import (
     NotOnWhatsApp,
     ProviderRejected,
+    ProviderSendFailed,
     ProviderState,
     ProviderStatus,
     ProviderUnavailable,
@@ -38,6 +42,7 @@ _AUTH_REJECTED = "Kunci API gateway ditolak."
 _UNAVAILABLE = "Gateway WhatsApp tidak tersedia."
 _BAD_RESPONSE = "Gateway WhatsApp mengirim respons yang tidak valid."
 _REJECTED = "Permintaan ditolak gateway."
+_SEND_FAILED = "WhatsApp gagal mengirim pesan ini."
 # 4xx answers that say "not now" or "not configured" rather than "this request is wrong".
 _TRANSIENT_CLIENT_ERRORS = frozenset({401, 403, 404, 429})
 
@@ -60,6 +65,9 @@ class GatewayProvider:
         if response.status_code == 404 and _json_error(response) == "not_on_whatsapp":
             logger.info("Gateway: %s is not on WhatsApp (ref %s)", masked, client_ref)
             raise NotOnWhatsApp("Nomor tidak terdaftar di WhatsApp.")
+        if response.status_code == 502 and _json_error(response) == "send_failed":
+            logger.warning("Gateway could not send to %s (ref %s)", masked, client_ref)
+            raise ProviderSendFailed(_SEND_FAILED)
         _raise_for_failure(response, masked)
 
         body = _json_object(response)
