@@ -24,6 +24,7 @@ from app.modules.whatsapp.fake import FakeProvider
 from app.modules.whatsapp.provider import (
     NotOnWhatsApp,
     ProviderRejected,
+    ProviderSendFailed,
     ProviderStatus,
     ProviderUnavailable,
 )
@@ -718,6 +719,25 @@ async def test_one_failure_does_not_stop_the_rest() -> None:
     assert (await get_message(healthy)).status == "sent"
     assert [sent.client_ref for sent in fake.sent] == [f"msg-{healthy}"]
     assert (await get_settings()).consecutive_failures == 0  # the success reset the counter
+
+
+async def test_send_failed_retries_that_message_and_the_queue_carries_on() -> None:
+    # The gateway is connected but WhatsApp refused one recipient: only that message waits.
+    failing = await queued_message()
+    healthy = await queued_message()
+    fake = FakeProvider()
+    fake.fail_next(ProviderSendFailed("WhatsApp gagal mengirim pesan ini."))
+
+    assert await run(fake) == 2
+
+    message = await get_message(failing)
+    assert message.status == "queued"
+    assert message.attempts == 1
+    assert message.error == "WhatsApp gagal mengirim pesan ini."
+    assert message.next_attempt_at is not None
+    assert ensure_utc(message.next_attempt_at) == NOW + timedelta(minutes=5)
+    assert (await get_message(healthy)).status == "sent"
+    assert (await get_settings()).paused_reason is None
 
 
 async def test_circuit_breaker_after_5_consecutive_failures_sets_paused_reason_and_stops() -> None:

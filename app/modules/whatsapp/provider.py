@@ -29,6 +29,11 @@ class ProviderUnavailable(ProviderError):
     """The provider could not deliver right now (transient, or misconfigured)."""
 
 
+class ProviderSendFailed(ProviderError):
+    """The provider is up but could not send this one message (for example WhatsApp refused the
+    recipient). Retry this message later; the other messages can still go out."""
+
+
 class ProviderRejected(ProviderError):
     """The provider refused this request as malformed (permanent; retrying cannot help)."""
 

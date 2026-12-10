@@ -14,6 +14,7 @@ from app.modules.whatsapp.provider import (
     NotOnWhatsApp,
     ProviderError,
     ProviderRejected,
+    ProviderSendFailed,
     ProviderStatus,
     ProviderUnavailable,
     SendResult,
@@ -109,6 +110,25 @@ async def test_gateway_5xx_maps_to_unavailable_without_leaking_body() -> None:
         await gateway.send(phone=PHONE, text=TEXT, client_ref="r")
     assert "SECRET-TRACE" not in str(info.value)
     assert API_KEY not in str(info.value)
+
+
+async def test_gateway_502_send_failed_maps_to_send_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gateway = make_gateway(json_transport(502, {"error": "send_failed"}))
+    with caplog.at_level(logging.DEBUG), pytest.raises(ProviderSendFailed) as info:
+        await gateway.send(phone=PHONE, text=TEXT, client_ref="r")
+    assert str(info.value) == "WhatsApp gagal mengirim pesan ini."
+    assert not isinstance(info.value, ProviderUnavailable)
+    assert PHONE not in caplog.text
+    assert "7890" in caplog.text
+
+
+async def test_gateway_502_with_other_body_is_unavailable() -> None:
+    # A proxy's 502 (no gateway JSON) says nothing about the message: the gateway is down.
+    gateway = make_gateway(json_transport(502, {"error": "bad_gateway"}))
+    with pytest.raises(ProviderUnavailable):
+        await gateway.send(phone=PHONE, text=TEXT, client_ref="r")
 
 
 @pytest.mark.parametrize("status_code", [401, 403])
