@@ -10,12 +10,19 @@ from sqlalchemy.exc import IntegrityError
 from app.api.deps import get_clock
 from app.db.session import get_session_factory
 from app.modules.audit.model import AuditEvent
+from app.modules.imports.apply import apply_rows
+from app.modules.imports.validation import ValidRow
 from app.modules.invoices.model import Invoice
+from app.modules.messages.model import Message
+from app.modules.roles.model import Role
 from app.modules.students.model import Student
+from app.modules.users.model import User
 
 STUDENTS_URL = "/api/v1/students"
 INVOICES_URL = "/api/v1/invoices"
 AUDIT_URL = "/api/v1/audit-events"
+DASHBOARD_URL = "/api/v1/dashboard/summary"
+REPORTS_URL = "/api/v1/reports/billing"
 
 
 async def make_student(
@@ -591,3 +598,334 @@ async def test_audit_log_lists_new_events(
     )
 
     assert response.json()["total"] == 1
+
+
+# --- soft delete and restore ------------------------------------------------------------------
+
+
+async def _make_message(
+    student_id: int,
+    invoice_id: int,
+    *,
+    status: str = "queued",
+    provider_message_id: str | None = None,
+) -> int:
+    async with get_session_factory()() as db:
+        msg = Message(
+            student_id=student_id,
+            invoice_id=invoice_id,
+            kind="manual",
+            scheduled_date=date(2026, 11, 1),
+            body="Pengingat tagihan",
+            status=status,
+            provider_message_id=provider_message_id,
+        )
+        db.add(msg)
+        await db.commit()
+        return msg.id
+
+
+async def _make_readonly_headers(client: httpx.AsyncClient) -> dict[str, str]:
+    from app.core.permissions import INVOICES_READ
+    from app.core.security import hash_password
+    from app.modules.roles.model import Permission
+    from tests.helpers import PASSWORD, auth_headers
+
+    async with get_session_factory()() as db:
+        perm = await db.scalar(select(Permission).where(Permission.code == INVOICES_READ))
+        assert perm is not None
+        role = Role(
+            name="invoice_viewer",
+            description="Viewer",
+            is_system=False,
+            permissions=[perm],
+        )
+        db.add(role)
+        await db.flush()
+        user = User(
+            email="viewer@example.com",
+            full_name="Viewer",
+            password_hash=hash_password(PASSWORD),
+            is_active=True,
+            roles=[role],
+        )
+        db.add(user)
+        await db.commit()
+    return await auth_headers(client, "viewer@example.com")
+
+
+async def test_invoice_soft_delete_hides_from_lists_dashboard_reports_and_audits(
+    app: FastAPI, client: httpx.AsyncClient, staf_headers: dict[str, str]
+) -> None:
+    student_id = await make_student("2201", "Budi")
+    deleted_id = await make_invoice(
+        student_id, "INV-DEL", semester="2024/2025 Ganjil", amount=1_500_000, status="paid"
+    )
+    active_id = await make_invoice(
+        student_id, "INV-KEEP", semester="2025/2026 Ganjil", amount=2_000_000, status="unpaid"
+    )
+    instant = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
+    freeze_clock(app, instant)
+
+    response = await client.delete(
+        f"{INVOICES_URL}/{deleted_id}",
+        params={"reason": "  Data trial dihapus di Civitas  "},
+        headers=staf_headers,
+    )
+    assert response.status_code == 204
+
+    # Hidden from active list & filter options
+    active_list = await client.get(INVOICES_URL, headers=staf_headers)
+    assert active_list.status_code == 200
+    assert [row["id"] for row in active_list.json()["items"]] == [active_id]
+
+    active_filters = await client.get(f"{INVOICES_URL}/filter-options", headers=staf_headers)
+    assert active_filters.json() == {"semesters": ["2025/2026 Ganjil"]}
+
+    # Excluded from dashboard and reports
+    dashboard = await client.get(DASHBOARD_URL, headers=staf_headers)
+    assert dashboard.status_code == 200
+    assert dashboard.json()["invoices"]["total"] == 1
+    assert dashboard.json()["invoices"]["total_amount"] == 2_000_000
+    assert dashboard.json()["invoices"]["paid"] == 0
+
+    report = await client.get(REPORTS_URL, params={"preset": "weekly"}, headers=staf_headers)
+    assert report.status_code == 200
+    assert report.json()["summary"]["invoices"]["total"] == 1
+    assert report.json()["summary"]["invoices"]["total_amount"] == 2_000_000
+
+    # Audit event written
+    events = await audit_events("invoice.deleted")
+    assert len(events) == 1
+    assert events[0].actor == "staf@example.com"
+    assert events[0].entity == "invoice"
+    assert events[0].entity_id == str(deleted_id)
+    assert events[0].detail == {
+        "invoice_code": "INV-DEL",
+        "status": "paid",
+        "amount": 1_500_000,
+        "reason": "Data trial dihapus di Civitas",
+    }
+
+
+async def test_invoice_soft_delete_without_reason_stores_null(
+    client: httpx.AsyncClient, staf_headers: dict[str, str]
+) -> None:
+    student_id = await make_student("2201", "Budi")
+    invoice_id = await make_invoice(student_id, "INV-1")
+
+    response = await client.delete(
+        f"{INVOICES_URL}/{invoice_id}", params={"reason": "   "}, headers=staf_headers
+    )
+    assert response.status_code == 204
+
+    deleted_list = await client.get(INVOICES_URL, params={"deleted": "true"}, headers=staf_headers)
+    assert deleted_list.status_code == 200
+    item = deleted_list.json()["items"][0]
+    assert item["id"] == invoice_id
+    assert item["delete_reason"] is None
+    assert item["deleted_by"] == "staf@example.com"
+    assert item["deleted_at"] is not None
+
+
+async def test_invoice_soft_delete_cancels_pending_messages_and_keeps_sent(
+    app: FastAPI, client: httpx.AsyncClient, staf_headers: dict[str, str]
+) -> None:
+    student_id = await make_student("2201", "Budi")
+    invoice_id = await make_invoice(student_id, "INV-1")
+    queued_id = await _make_message(student_id, invoice_id, status="queued")
+    unassigned_sending_id = await _make_message(
+        student_id, invoice_id, status="sending", provider_message_id=None
+    )
+    sent_id = await _make_message(
+        student_id, invoice_id, status="sent", provider_message_id="wa-msg-1"
+    )
+    freeze_clock(app, datetime(2026, 11, 20, 12, 0, tzinfo=UTC))
+
+    response = await client.delete(f"{INVOICES_URL}/{invoice_id}", headers=staf_headers)
+    assert response.status_code == 204
+
+    async with get_session_factory()() as db:
+        queued = await db.get(Message, queued_id)
+        unassigned = await db.get(Message, unassigned_sending_id)
+        sent = await db.get(Message, sent_id)
+        assert queued is not None
+        assert queued.status == "cancelled"
+        assert queued.cancel_reason == "manual"
+        assert queued.error == "Tagihan dihapus oleh staf."
+        assert unassigned is not None
+        assert unassigned.status == "cancelled"
+        assert unassigned.cancel_reason == "manual"
+        assert sent is not None
+        assert sent.status == "sent"
+
+
+async def test_deleted_invoices_list_filter_options_sort_and_restore(
+    app: FastAPI, client: httpx.AsyncClient, staf_headers: dict[str, str]
+) -> None:
+    student_id = await make_student("2201", "Budi")
+    first_id = await make_invoice(
+        student_id, "INV-1", semester="2024/2025 Ganjil", amount=1_000_000
+    )
+    second_id = await make_invoice(
+        student_id, "INV-2", semester="2025/2026 Ganjil", amount=2_000_000
+    )
+    third_id = await make_invoice(student_id, "INV-3", semester="2025/2026 Genap", amount=3_000_000)
+
+    freeze_clock(app, datetime(2026, 11, 20, 9, 0, tzinfo=UTC))
+    assert (
+        await client.delete(
+            f"{INVOICES_URL}/{first_id}", params={"reason": "Trial"}, headers=staf_headers
+        )
+    ).status_code == 204
+
+    freeze_clock(app, datetime(2026, 11, 21, 9, 0, tzinfo=UTC))
+    assert (
+        await client.delete(
+            f"{INVOICES_URL}/{second_id}", params={"reason": "Salah input"}, headers=staf_headers
+        )
+    ).status_code == 204
+
+    deleted_list = await client.get(
+        INVOICES_URL,
+        params={"deleted": "true", "sort_by": "deleted_at", "sort_order": "asc"},
+        headers=staf_headers,
+    )
+    assert deleted_list.status_code == 200
+    body = deleted_list.json()
+    assert body["total"] == 2
+    assert [row["id"] for row in body["items"]] == [first_id, second_id]
+    assert body["items"][0]["delete_reason"] == "Trial"
+    assert body["items"][0]["deleted_by"] == "staf@example.com"
+    assert body["items"][1]["delete_reason"] == "Salah input"
+
+    deleted_filters = await client.get(
+        f"{INVOICES_URL}/filter-options", params={"deleted": "true"}, headers=staf_headers
+    )
+    assert deleted_filters.status_code == 200
+    assert deleted_filters.json() == {"semesters": ["2025/2026 Ganjil", "2024/2025 Ganjil"]}
+
+    # Restore the first invoice
+    freeze_clock(app, datetime(2026, 11, 22, 9, 0, tzinfo=UTC))
+    restored = await client.post(f"{INVOICES_URL}/{first_id}/restore", headers=staf_headers)
+    assert restored.status_code == 200
+    restored_body = restored.json()
+    assert restored_body["id"] == first_id
+    assert restored_body["deleted_at"] is None
+    assert restored_body["deleted_by"] is None
+    assert restored_body["delete_reason"] is None
+
+    # Appears in active list and dashboard again
+    active_list = await client.get(INVOICES_URL, headers=staf_headers)
+    assert {row["id"] for row in active_list.json()["items"]} == {first_id, third_id}
+    assert active_list.json()["total"] == 2
+
+    dashboard = await client.get(DASHBOARD_URL, headers=staf_headers)
+    assert dashboard.json()["invoices"]["total"] == 2
+    assert dashboard.json()["invoices"]["total_amount"] == 4_000_000
+
+    # Audit event written
+    events = await audit_events("invoice.restored")
+    assert len(events) == 1
+    assert events[0].actor == "staf@example.com"
+    assert events[0].entity_id == str(first_id)
+    assert events[0].detail == {
+        "invoice_code": "INV-1",
+        "status": "unpaid",
+        "amount": 1_000_000,
+        "previous_reason": "Trial",
+    }
+
+
+async def test_invoice_delete_and_restore_error_cases(
+    client: httpx.AsyncClient, staf_headers: dict[str, str]
+) -> None:
+    student_id = await make_student("2201", "Budi")
+    invoice_id = await make_invoice(student_id, "INV-1")
+
+    # Missing invoice
+    assert (await client.delete(f"{INVOICES_URL}/9999", headers=staf_headers)).status_code == 404
+    assert (
+        await client.post(f"{INVOICES_URL}/9999/restore", headers=staf_headers)
+    ).status_code == 404
+
+    # Restore active invoice -> 409
+    assert (
+        await client.post(f"{INVOICES_URL}/{invoice_id}/restore", headers=staf_headers)
+    ).status_code == 409
+
+    # Delete twice -> second is 404
+    first_del = await client.delete(f"{INVOICES_URL}/{invoice_id}", headers=staf_headers)
+    assert first_del.status_code == 204
+    second_del = await client.delete(f"{INVOICES_URL}/{invoice_id}", headers=staf_headers)
+    assert second_del.status_code == 404
+
+    # Restore when student is soft-deleted -> 409
+    async with get_session_factory()() as db:
+        student = await db.get(Student, student_id)
+        assert student is not None
+        student.deleted_at = datetime(2026, 11, 20, tzinfo=UTC)
+        student.deleted_by = "admin@example.com"
+        await db.commit()
+
+    blocked = await client.post(f"{INVOICES_URL}/{invoice_id}/restore", headers=staf_headers)
+    assert blocked.status_code == 409
+
+
+async def test_invoice_delete_and_restore_access_control(
+    client: httpx.AsyncClient, pimpinan_headers: dict[str, str]
+) -> None:
+    readonly_headers = await _make_readonly_headers(client)
+
+    assert (await client.delete(f"{INVOICES_URL}/1")).status_code == 401
+    assert (await client.post(f"{INVOICES_URL}/1/restore")).status_code == 401
+
+    assert (await client.delete(f"{INVOICES_URL}/1", headers=pimpinan_headers)).status_code == 403
+    assert (
+        await client.post(f"{INVOICES_URL}/1/restore", headers=pimpinan_headers)
+    ).status_code == 403
+
+    assert (await client.delete(f"{INVOICES_URL}/1", headers=readonly_headers)).status_code == 403
+    assert (
+        await client.post(f"{INVOICES_URL}/1/restore", headers=readonly_headers)
+    ).status_code == 403
+
+
+async def test_reimport_restores_soft_deleted_invoice_and_clears_delete_reason(
+    client: httpx.AsyncClient, staf_headers: dict[str, str]
+) -> None:
+    student_id = await make_student("2201", "Budi")
+    invoice_id = await make_invoice(student_id, "INV-1")
+    assert (
+        await client.delete(
+            f"{INVOICES_URL}/{invoice_id}", params={"reason": "Dihapus"}, headers=staf_headers
+        )
+    ).status_code == 204
+
+    now = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    row = ValidRow(
+        row_number=2,
+        nim="2201",
+        name="Budi",
+        study_program="Teknik Informatika",
+        cohort="2022",
+        phone="+6281234567890",
+        invoice_code="INV-1",
+        semester="2025/2026 Ganjil",
+        amount=5_000_000,
+        due_date=date(2026, 11, 15),
+        status="unpaid",
+        paid_at=None,
+        paid_via=None,
+        phone_raw="081234567890",
+    )
+    async with get_session_factory()() as db:
+        await apply_rows(
+            db, [row], source="siakad", actor="staf@example.com", now=now, today=now.date()
+        )
+        await db.commit()
+        restored = await db.get(Invoice, invoice_id)
+        assert restored is not None
+        assert restored.deleted_at is None
+        assert restored.deleted_by is None
+        assert restored.delete_reason is None

@@ -29,6 +29,9 @@ class InvoiceRead(BaseModel):
     exempt_reason: str | None
     exempt_until: date | None
     escalated_at: datetime | None
+    deleted_at: datetime | None = None
+    deleted_by: str | None = None
+    delete_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 
