@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from datetime import date
 
-from sqlalchemy import distinct, or_, select
+from sqlalchemy import Select, distinct, or_, select
 
 from app.modules.students.model import Student
 from app.shared.pagination import ListParams
@@ -19,10 +19,18 @@ class InvoiceRepository(BaseRepository[Invoice]):
         "amount": Invoice.amount,
         "due_date": Invoice.due_date,
         "status": Invoice.status,
+        "deleted_at": Invoice.deleted_at,
         "created_at": Invoice.created_at,
         "updated_at": Invoice.updated_at,
     }
     default_sort = "due_date"
+
+    def select_deleted(self) -> Select[tuple[Invoice]]:
+        """Base query for soft-deleted invoices."""
+        return select(self.model).where(self.model.deleted_at.is_not(None))
+
+    async def get_any(self, item_id: int) -> Invoice | None:
+        return await self.db.scalar(select(self.model).where(self.model.id == item_id))
 
     async def search(
         self,
@@ -33,8 +41,9 @@ class InvoiceRepository(BaseRepository[Invoice]):
         due_from: date | None = None,
         due_to: date | None = None,
         student_id: int | None = None,
+        deleted: bool = False,
     ) -> tuple[Sequence[Invoice], int]:
-        stmt = self.select()
+        stmt = self.select_deleted() if deleted else self.select()
         if params.search:
             pattern = like_pattern(params.search)
             # Join only for matching; the student itself is loaded by the relationship.
@@ -57,11 +66,14 @@ class InvoiceRepository(BaseRepository[Invoice]):
             stmt = stmt.where(Invoice.student_id == student_id)
         return await self.paginate(stmt, params)
 
-    async def distinct_semesters(self) -> list[str]:
+    async def distinct_semesters(self, *, deleted: bool = False) -> list[str]:
+        deleted_filter = (
+            Invoice.deleted_at.is_not(None) if deleted else Invoice.deleted_at.is_(None)
+        )
         stmt = (
             select(distinct(Invoice.semester))
             .where(
-                Invoice.deleted_at.is_(None),
+                deleted_filter,
                 Invoice.semester != "",
             )
             .order_by(Invoice.semester.desc())

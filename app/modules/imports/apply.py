@@ -46,6 +46,8 @@ def _restore(target: Student | Invoice) -> bool:
         return False
     target.deleted_at = None
     target.deleted_by = None
+    if isinstance(target, Invoice):
+        target.delete_reason = None
     return True
 
 

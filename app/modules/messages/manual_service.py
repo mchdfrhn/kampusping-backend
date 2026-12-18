@@ -46,17 +46,29 @@ class ManualMessageService:
     async def get_filter_options(self) -> ManualFilterOptionsRead:
         cohorts_query = (
             select(distinct(Student.cohort))
-            .where(Student.cohort.is_not(None), Student.cohort != "")
+            .where(
+                Student.deleted_at.is_(None),
+                Student.cohort.is_not(None),
+                Student.cohort != "",
+            )
             .order_by(Student.cohort.desc())
         )
         study_programs_query = (
             select(distinct(Student.study_program))
-            .where(Student.study_program.is_not(None), Student.study_program != "")
+            .where(
+                Student.deleted_at.is_(None),
+                Student.study_program.is_not(None),
+                Student.study_program != "",
+            )
             .order_by(Student.study_program.asc())
         )
         semesters_query = (
             select(distinct(Invoice.semester))
-            .where(Invoice.semester.is_not(None), Invoice.semester != "")
+            .where(
+                Invoice.deleted_at.is_(None),
+                Invoice.semester.is_not(None),
+                Invoice.semester != "",
+            )
             .order_by(Invoice.semester.desc())
         )
         breakdowns_query = select(Invoice.breakdown).where(

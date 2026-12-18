@@ -12,7 +12,10 @@ from .constants import InvoiceStatus
 
 class Invoice(AuditedModel):
     __tablename__ = "invoices"
-    __table_args__ = (Index("ix_invoices_status_due_date", "status", "due_date"),)
+    __table_args__ = (
+        Index("ix_invoices_status_due_date", "status", "due_date"),
+        Index("ix_invoices_deleted_at", "deleted_at"),
+    )
 
     invoice_code: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
     student_id: Mapped[int] = mapped_column(ForeignKey("students.id"), nullable=False, index=True)
@@ -29,5 +32,6 @@ class Invoice(AuditedModel):
     exempt_reason: Mapped[str | None] = mapped_column(String(500))
     exempt_until: Mapped[date | None] = mapped_column(Date)
     escalated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delete_reason: Mapped[str | None] = mapped_column(String(500))
 
     student: Mapped[Student] = relationship(lazy="selectin")
